@@ -1,5 +1,5 @@
 // @ts-nocheck
-import React, { ReactNode, useCallback, useState, useEffect } from "react";
+import React, { ReactNode, useCallback, useState, useEffect, useRef } from "react";
 import { NodeResizeControl, Position, useNodeId, useStore, useUpdateNodeInternals } from "@xyflow/react";
 import "@xyflow/react/dist/base.css";
 import NodeHeader from "./NodeHeader";
@@ -74,9 +74,20 @@ function BaseNode({ nodeData, inject, hidden, executor, dynamicHandles, labels, 
         .map((h) => `${h.id}:${connected.filter((c) => c === h.id).length}`)
         .join(",");
     const updateNodeInternals = useUpdateNodeInternals();
+    // and a socket hidden or shown (a mode taking an output away) is a handle gone or back, measured again too
+    const hiddenSockets = Object.keys(hidden ?? {})
+        .filter((id) => hidden[id])
+        .join(",");
     useEffect(() => {
         if (multiInputs && nodeId && !preview) updateNodeInternals(nodeId);
     }, [multiInputs, nodeId, preview, updateNodeInternals]);
+    // react flow measures a new node itself, only a change after that
+    const measuredHidden = useRef(hiddenSockets);
+    useEffect(() => {
+        if (measuredHidden.current === hiddenSockets) return;
+        measuredHidden.current = hiddenSockets;
+        if (nodeId && !preview) updateNodeInternals(nodeId);
+    }, [hiddenSockets, nodeId, preview, updateNodeInternals]);
 
     // the sockets drawn on the expanded node, a collapsed one draws them on its ends
     const visibleHandles = (side: string) => (nodeData == null ? [] : [...nodeData["handles"][side], ...(dynamicHandles?.[side] ?? [])].filter((handle) => !hidden?.[handle["id"]]));
@@ -159,7 +170,8 @@ function BaseNode({ nodeData, inject, hidden, executor, dynamicHandles, labels, 
                     <>
                         <div className={`node-field field-${handleType}`} style={{ position: "relative", display: uiHidden ? "none" : bareRow ? "flex" : "inherit", ...(bareRow ? { alignItems: "center", gap: "4px" } : {}), ...rowStyle }}>
                             {labels?.[handle["id"]] ?? numberBox ?? <span style={{ float: rfHandleType ? "left" : "right", marginLeft: rfHandleType ? "" : "auto" }}>{handle["name"]}</span>}
-                            {drawSocket(handle, rfHandleType, multi)}
+                            {/* a hidden socket has no handle, a link still on it (an output a mode took away) isn't drawn */}
+                            {!uiHidden && drawSocket(handle, rfHandleType, multi)}
                             {bareRow && error && !preview && <ErrorBadge message={error} size={16} />}
                             {bareRow && bareOutput && drawSocket(bareOutput, false, null)}
                         </div>

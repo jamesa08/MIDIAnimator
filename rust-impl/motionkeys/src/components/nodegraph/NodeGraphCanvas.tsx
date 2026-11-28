@@ -19,6 +19,9 @@ import { useConsoleSettings } from "../../utils/console";
 // every edge is drawn in its sockets' colors
 const edgeTypes = { default: TypedEdge };
 
+// react flow's warnings, but a link on a socket its node hides (an output a mode took away) is left undrawn on purpose
+const onFlowError = (id: string, message: string) => id !== "008" && console.warn(`[React Flow]: ${message}`);
+
 // a theme's paper texture (index.css .canvas-paper), pinned to the graph. it's its own gpu layer that panning only
 // slides, so moving the graph never repaints it. the vars live on this element alone so no other styles recalculate
 function CanvasPaper() {
@@ -299,6 +302,7 @@ function NodeGraphCanvas({ frozen = false, children, nodes, edges, onBoxSockets,
         <ReactFlow
             nodeTypes={nodeTypes}
             edgeTypes={edgeTypes}
+            onError={onFlowError}
             connectionLineComponent={ConnectionLine}
             selectionOnDrag={!frozen}
             multiSelectionKeyCode={null}
