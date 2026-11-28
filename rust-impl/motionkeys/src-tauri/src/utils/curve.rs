@@ -124,7 +124,8 @@ pub fn segment_points(a: &Key, b: &Key) -> [[f64; 2]; 4] {
     [p0, p1, p2, p3]
 }
 
-fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, u: f64) -> f64 {
+/// one coordinate of a bezier segment at its parameter `u`, 0 to 1
+pub fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, u: f64) -> f64 {
     let s = 1.0 - u;
     s * s * s * p0 + 3.0 * s * s * u * p1 + 3.0 * s * u * u * p2 + u * u * u * p3
 }

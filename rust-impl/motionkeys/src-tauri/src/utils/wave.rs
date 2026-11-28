@@ -3,16 +3,18 @@
 
 use std::f64::consts::PI;
 
-use crate::utils::curve::{auto_handles, segment_value, Interpolation, Key};
+use crate::utils::curve::{auto_handles, cubic, Interpolation, Key};
 
 /// how far a baked curve may be from its function, a share of how far the function moves (the bridges' tolerance, §14)
 pub const TOLERANCE: f64 = 0.001;
 
-// how many samples look for turns in each piece of a function, and check each baked segment
+// how many samples look for turns in each piece of a function, and measure each baked segment
 const SEARCH_SAMPLES: usize = 512;
-const CHECK_SAMPLES: usize = 24;
+const CHECK_SAMPLES: usize = 48;
 // how many times a segment can be split in half to follow its function
 const MAX_SPLITS: u32 = 12;
+// the shortest a fitted handle gets, a share of its segment
+const MIN_HANDLE: f64 = 0.02;
 
 // MARK: - Spring
 
@@ -203,10 +205,10 @@ struct Point {
     slope_out: f64,
 }
 
-/// bezier keys that follow `value` from the first break to the last within `TOLERANCE`. `slope(t, after)` is the
-/// function's slope on either side of `t`, `breaks` are where it jumps (and where the function starts and ends moving,
-/// it holds past them). keys go on the breaks and every turn, each with its slope's handles a third of the way to its
-/// neighbors, and segments that stray too far get a key in their middle
+/// bezier keys that follow `value` from the first break to the last within `TOLERANCE`, with as few keys as it takes.
+/// `slope(t, after)` is the function's slope on either side of `t`, `breaks` are where it jumps (and where the function
+/// starts and ends moving, it holds past them). keys go on the breaks and every turn, each handle along its slope and as
+/// long as follows the function closest, and only segments that still stray get a key in their middle
 pub fn bake(value: impl Fn(f64) -> f64, slope: impl Fn(f64, bool) -> f64, breaks: &[f64]) -> Vec<Key> {
     let mut breaks: Vec<f64> = breaks.iter().copied().filter(|t| t.is_finite()).collect();
     breaks.sort_by(f64::total_cmp);
@@ -247,12 +249,12 @@ pub fn bake(value: impl Fn(f64) -> f64, slope: impl Fn(f64, bool) -> f64, breaks
     let (low, high) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| (low.min(p.value), high.max(p.value)));
     let tolerance = (TOLERANCE * (high - low)).max(1e-9);
 
-    let mut out = Vec::with_capacity(points.len() * 2);
+    let mut out = Vec::with_capacity(points.len());
     for pair in points.windows(2) {
         follow(&value, &point, pair[0], pair[1], tolerance, MAX_SPLITS, &mut out);
     }
     if let Some(last) = points.last() {
-        out.push(*last);
+        out.push((*last, [0.0; 2]));
     }
     keys(&out)
 }
@@ -271,21 +273,47 @@ fn turn(slope: &impl Fn(f64, bool) -> f64, mut t0: f64, mut t1: f64) -> f64 {
     0.5 * (t0 + t1)
 }
 
-/// the segment from `a` to `b` as it would be baked
-fn segment(a: Point, b: Point) -> [Key; 2] {
-    let third = (b.time - a.time) / 3.0;
-    [Key::with_handles(a.time, a.value, Interpolation::Bezier, [a.time, a.value], [a.time + third, a.value + a.slope_out * third]), Key::with_handles(b.time, b.value, Interpolation::Bezier, [b.time - third, b.value - b.slope_in * third], [b.time, b.value])]
+/// the segment from `a` to `b`'s control points, its handles `handles` long (shares of the segment) along their slopes
+fn segment(a: Point, b: Point, handles: [f64; 2]) -> [[f64; 2]; 4] {
+    let (out, back) = (handles[0] * (b.time - a.time), handles[1] * (b.time - a.time));
+    [[a.time, a.value], [a.time + out, a.value + a.slope_out * out], [b.time - back, b.value - b.slope_in * back], [b.time, b.value]]
 }
 
-/// pushes `a` and the points between it and `b` it takes to follow the function, halving the segment while it strays
-fn follow(value: &impl Fn(f64) -> f64, point: &impl Fn(f64) -> Point, a: Point, b: Point, tolerance: f64, splits: u32, out: &mut Vec<Point>) {
-    let [ka, kb] = segment(a, b);
-    let strays = (1..CHECK_SAMPLES).any(|i| {
-        let t = a.time + (b.time - a.time) * i as f64 / CHECK_SAMPLES as f64;
-        (segment_value(&ka, &kb, t) - value(t)).abs() > tolerance
-    });
-    if !strays || splits == 0 {
-        out.push(a);
+/// the furthest the segment is from the function, sampled along it
+fn stray(value: &impl Fn(f64) -> f64, a: Point, b: Point, handles: [f64; 2]) -> f64 {
+    let p = segment(a, b, handles);
+    (1..CHECK_SAMPLES)
+        .map(|i| {
+            let u = i as f64 / CHECK_SAMPLES as f64;
+            (cubic(p[0][1], p[1][1], p[2][1], p[3][1], u) - value(cubic(p[0][0], p[1][0], p[2][0], p[3][0], u))).abs()
+        })
+        .fold(0.0, f64::max)
+}
+
+/// the handle lengths that follow the function closest from `a` to `b`, and how far they stray. a search that steps
+/// them both ways and halves its step when no step helps, from handles a third long. they add up to at most the
+/// segment, so time never runs back
+fn fit(value: &impl Fn(f64) -> f64, a: Point, b: Point) -> ([f64; 2], f64) {
+    let mut best = [1.0 / 3.0; 2];
+    let mut error = stray(value, a, b, best);
+    let mut step = 0.1;
+    while step > 1e-4 && error > 0.0 {
+        let tries = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]].map(|[x, y]| [best[0] + x * step, best[1] + y * step]);
+        let better = tries.into_iter().filter(|h| h[0] >= MIN_HANDLE && h[1] >= MIN_HANDLE && h[0] + h[1] <= 1.0).map(|h| (h, stray(value, a, b, h))).filter(|(_, e)| *e < error).min_by(|x, y| x.1.total_cmp(&y.1));
+        match better {
+            Some((h, e)) => (best, error) = (h, e),
+            None => step *= 0.5,
+        }
+    }
+    (best, error)
+}
+
+/// pushes `a` with its segment's handles, and the points between it and `b` it takes to follow the function, halving
+/// the segment while it strays
+fn follow(value: &impl Fn(f64) -> f64, point: &impl Fn(f64) -> Point, a: Point, b: Point, tolerance: f64, splits: u32, out: &mut Vec<(Point, [f64; 2])>) {
+    let (handles, error) = fit(value, a, b);
+    if error <= tolerance || splits == 0 {
+        out.push((a, handles));
         return;
     }
     let mid = point(0.5 * (a.time + b.time));
@@ -293,24 +321,18 @@ fn follow(value: &impl Fn(f64) -> f64, point: &impl Fn(f64) -> Point, a: Point, 
     follow(value, point, mid, b, tolerance, splits - 1, out);
 }
 
-/// the keys through the points, each handle a third of the way to its neighbor along its slope on that side. the ends'
-/// outer handles stay on them
-fn keys(points: &[Point]) -> Vec<Key> {
+/// the keys through the points, each with the handles of the segments on either side of it. the ends' outer handles
+/// stay on them
+fn keys(points: &[(Point, [f64; 2])]) -> Vec<Key> {
     (0..points.len())
         .map(|i| {
-            let p = points[i];
+            let p = points[i].0;
             let left = match i.checked_sub(1).map(|j| points[j]) {
-                Some(prev) => {
-                    let third = (p.time - prev.time) / 3.0;
-                    [p.time - third, p.value - p.slope_in * third]
-                }
+                Some((prev, handles)) => segment(prev, p, handles)[2],
                 None => [p.time, p.value],
             };
             let right = match points.get(i + 1) {
-                Some(next) => {
-                    let third = (next.time - p.time) / 3.0;
-                    [p.time + third, p.value + p.slope_out * third]
-                }
+                Some(&(next, _)) => segment(p, next, points[i].1)[1],
                 None => [p.time, p.value],
             };
             Key::with_handles(p.time, p.value, Interpolation::Bezier, left, right)

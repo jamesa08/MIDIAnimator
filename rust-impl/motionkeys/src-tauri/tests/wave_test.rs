@@ -80,8 +80,8 @@ fn a_spring_follows_its_damped_sine() {
         assert_eq!(check_keys(&keys), None);
         // the tolerance, with a little room for the check sampling between the baker's samples
         assert!(worst(&keys, |t| s.value(t)) <= TOLERANCE * range(&keys) * 1.5, "dampen {dampen} strays {}", worst(&keys, |t| s.value(t)));
-        // a few keys a swing, not a key a frame
-        assert!(keys.len() <= 4 * 8 + 2, "dampen {dampen} has {} keys", keys.len());
+        // a key on each of its 8 turns and its ends, and a few more only where the swings die down fastest
+        assert!(keys.len() <= 8 + 2 + 3, "dampen {dampen} has {} keys", keys.len());
     }
 }
 
@@ -126,6 +126,11 @@ fn a_cymbal_follows_its_two_springs() {
             let error = worst(keys, |t| c.value(axis, t));
             assert!(error <= TOLERANCE * range(keys).max(1e-9) * 1.5, "angle {angle} axis {axis} strays {error}");
         }
+    }
+    // the node's crash is only its turns and its two ends, the handles' lengths do the rest
+    for keys in cymbal(45.0, 0.061).keys() {
+        let turns = keys.iter().filter(|k| k.left[1] == k.value && k.right[1] == k.value).count();
+        assert!(keys.len() <= turns + 2, "{} keys, {turns} turns", keys.len());
     }
 }
 
