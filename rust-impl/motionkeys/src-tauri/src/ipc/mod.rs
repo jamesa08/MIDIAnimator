@@ -429,9 +429,9 @@ pub fn take_messages(data: &mut Vec<u8>) -> Vec<Envelope> {
 
 /// makes a scene the bridge sent the scene of the tab the bridge is linked to, returns the tab if it should run
 /// (it's on screen, a tab in the background runs once it's shown). while the tab is paused for review the scene becomes
-/// its pending scene instead, so accepting it uses the newest scene. switching to another scene in Blender pauses the
-/// tab for review when the new scene's groups or objects differ. with no tab linked it goes nowhere. doesn't notify the
-/// front end, the caller calls `update_state()`
+/// its pending scene instead, so accepting it uses the newest scene, and one that matches the tab's own ends the pause.
+/// switching to another scene in Blender pauses the tab for review when the new scene's groups or objects differ. with
+/// no tab linked it goes nowhere. doesn't notify the front end, the caller calls `update_state()`
 pub fn apply_scene_update(body: Value) -> Result<Option<String>, String> {
     let mut scene = serde_json::from_value::<scene_generics::Scene>(body).map_err(|e| e.to_string())?;
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -447,8 +447,15 @@ pub fn apply_scene_update(body: Value) -> Result<Option<String>, String> {
     // the scene has no curves, they come in watch replies and curves messages
     carry_over_curves(&instance.scene, &mut scene);
     let switched = instance.scene.as_ref().is_some_and(|old| old.key() != scene.key());
-    if switched && compare_scene_data(instance.scene.as_ref(), &scene).has_changes() {
+    let differs = compare_scene_data(instance.scene.as_ref(), &scene).has_changes();
+    if switched && differs {
         instance.execution_paused = true;
+    }
+    // a paused tab whose newest scene matches its own again (Blender opened the file the tab was made with) has nothing
+    // left to review, it runs on this one like going live does
+    if instance.execution_paused && !differs {
+        instance.execution_paused = false;
+        instance.pending_scene = None;
     }
     if instance.execution_paused {
         instance.pending_scene = Some(scene);

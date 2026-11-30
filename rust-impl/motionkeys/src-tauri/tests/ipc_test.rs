@@ -168,6 +168,23 @@ fn scene_update_while_paused_is_pending() {
 }
 
 #[test]
+fn a_matching_scene_ends_the_pause() {
+    // the tab went live while Blender had another file open, the review waits
+    let _guard = lock_test();
+    *STATE.lock().unwrap() = linked_state();
+    apply_scene_update(scene_json(&["Pianos"], 1)).unwrap();
+    assert_eq!(apply_scene_update(named_scene_json("Other", &["Drums"], 1)), Ok(None));
+    assert!(STATE.lock().unwrap().active().execution_paused);
+
+    // Blender opens the tab's file: nothing is left to review, the tab runs on it
+    assert_eq!(apply_scene_update(scene_json(&["Pianos"], 1)), Ok(Some("tab-1".to_string())));
+    let state = STATE.lock().unwrap();
+    assert!(!state.active().execution_paused);
+    assert!(state.active().pending_scene.is_none());
+    assert_eq!(state.active().scene.as_ref().unwrap().object_groups[0].name, "Pianos");
+}
+
+#[test]
 fn scene_update_keeps_the_curves_of_watched_objects() {
     let _guard = lock_test();
     *STATE.lock().unwrap() = linked_state();
