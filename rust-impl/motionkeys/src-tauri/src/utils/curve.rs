@@ -203,6 +203,22 @@ pub fn evaluate(keys: &[Key], t: f64) -> Option<f64> {
 
 /// the value at `t` on the segment from `a` to `b`
 pub fn segment_value(a: &Key, b: &Key, t: f64) -> f64 {
+    value_on(a, b, t, solved(a, b, t))
+}
+
+// a bezier segment's control points and its parameter at `t`, none for the other interpolations
+type Solved = Option<([[f64; 2]; 4], f64)>;
+
+fn solved(a: &Key, b: &Key, t: f64) -> Solved {
+    (a.interpolation == Interpolation::Bezier).then(|| {
+        let p = segment_points(a, b);
+        let u = solve_u(&p, t);
+        (p, u)
+    })
+}
+
+// the value at `t` on the segment from `a` to `b`, `solved` at `t`
+fn value_on(a: &Key, b: &Key, t: f64, solved: Solved) -> f64 {
     match a.interpolation {
         Interpolation::Constant => a.value,
         Interpolation::Linear => {
@@ -214,11 +230,78 @@ pub fn segment_value(a: &Key, b: &Key, t: f64) -> f64 {
             }
         }
         Interpolation::Bezier => {
-            let p = segment_points(a, b);
-            let u = solve_u(&p, t);
+            let (p, u) = solved.expect("a bezier segment is solved");
             cubic(p[0][1], p[1][1], p[2][1], p[3][1], u)
         }
     }
+}
+
+// the slope on the segment from `a` to `b` where it's `solved`
+fn slope_on(a: &Key, b: &Key, solved: Solved) -> f64 {
+    match a.interpolation {
+        Interpolation::Constant => 0.0,
+        Interpolation::Linear => {
+            let d = b.time - a.time;
+            if d <= 0.0 {
+                0.0
+            } else {
+                (b.value - a.value) / d
+            }
+        }
+        Interpolation::Bezier => {
+            let (p, mut u) = solved.expect("a bezier segment is solved");
+            // a handle on its key has no direction there, a step inside shows where the curve heads
+            let mut dt = cubic_slope(p[0][0], p[1][0], p[2][0], p[3][0], u);
+            if dt.abs() < 1e-12 {
+                u = if u < 0.5 {
+                    1e-6
+                } else {
+                    1.0 - 1e-6
+                };
+                dt = cubic_slope(p[0][0], p[1][0], p[2][0], p[3][0], u);
+            }
+            if dt.abs() < 1e-12 {
+                return 0.0;
+            }
+            cubic_slope(p[0][1], p[1][1], p[2][1], p[3][1], u) / dt
+        }
+    }
+}
+
+/// `evaluate` (0 without keys) and `slope` before and after `t` at once, solving each segment they're on once
+pub fn value_and_slopes(keys: &[Key], t: f64) -> (f64, f64, f64) {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+        return (0.0, 0.0, 0.0);
+    };
+    // where each is on a segment, past the ends the value holds and the slopes are 0
+    let (value_inside, after_inside, before_inside) = (first.time < t && t < last.time, first.time <= t && t < last.time, first.time < t && t <= last.time);
+    // the value and the slope after `t` are on the same segment, the slope before is on the one ending at a key at `t`
+    let after = keys.partition_point(|key| key.time <= t).saturating_sub(1);
+    let before = keys.partition_point(|key| key.time < t).saturating_sub(1);
+    let on_after = after_inside.then(|| {
+        let i = after.min(keys.len() - 2);
+        (i, solved(&keys[i], &keys[i + 1], t))
+    });
+    let value = match on_after {
+        Some((i, s)) if value_inside => value_on(&keys[i], &keys[i + 1], t, s),
+        _ if t <= first.time => first.value,
+        _ => last.value,
+    };
+    let slope_after = match on_after {
+        Some((i, s)) if after_inside => slope_on(&keys[i], &keys[i + 1], s),
+        _ => 0.0,
+    };
+    let slope_before = if before_inside {
+        let i = before.min(keys.len() - 2);
+        let s = match on_after {
+            Some((j, s)) if j == i => s,
+            _ => solved(&keys[i], &keys[i + 1], t),
+        };
+        slope_on(&keys[i], &keys[i + 1], s)
+    } else {
+        0.0
+    };
+    (value, slope_before, slope_after)
 }
 
 /// how fast the curve changes at `t`, in value per second: on the segment before `t` when `before`, else the one after.
@@ -238,35 +321,7 @@ pub fn slope(keys: &[Key], t: f64, before: bool) -> f64 {
     }
     .min(keys.len() - 2);
     let (a, b) = (&keys[i], &keys[i + 1]);
-    match a.interpolation {
-        Interpolation::Constant => 0.0,
-        Interpolation::Linear => {
-            let d = b.time - a.time;
-            if d <= 0.0 {
-                0.0
-            } else {
-                (b.value - a.value) / d
-            }
-        }
-        Interpolation::Bezier => {
-            let p = segment_points(a, b);
-            let mut u = solve_u(&p, t);
-            // a handle on its key has no direction there, a step inside shows where the curve heads
-            let mut dt = cubic_slope(p[0][0], p[1][0], p[2][0], p[3][0], u);
-            if dt.abs() < 1e-12 {
-                u = if u < 0.5 {
-                    1e-6
-                } else {
-                    1.0 - 1e-6
-                };
-                dt = cubic_slope(p[0][0], p[1][0], p[2][0], p[3][0], u);
-            }
-            if dt.abs() < 1e-12 {
-                return 0.0;
-            }
-            cubic_slope(p[0][1], p[1][1], p[2][1], p[3][1], u) / dt
-        }
-    }
+    slope_on(a, b, solved(a, b, t))
 }
 
 // MARK: - Making keys

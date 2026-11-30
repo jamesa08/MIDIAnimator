@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::midi::MIDINote;
 use crate::scene_generics::AnimCurve;
-use crate::utils::curve::{auto_handles, evaluate, slope, sort_keys, Key};
+use crate::utils::curve::{auto_handles, evaluate, sort_keys, value_and_slopes, Key};
 use crate::utils::mapper::{CurveVars, Mappers, NoteContext, NoteVars};
 use crate::utils::momentum::{momentum_keys, MomentumNote, SAME_HIT};
 
@@ -199,38 +199,44 @@ pub fn find_overlap(key_list1: &[Key], key_list2: &[Key]) -> Vec<Key> {
 /// add: where the note overlaps the curve, both are added together. the handles of each key follow the other curve's
 /// slope, so a curve at rest leaves the other's keys as they are
 pub fn add_keyframes(inserted_keys: &mut Vec<Key>, next_keys: &mut Vec<Key>) {
-    let overlapping = find_overlap(inserted_keys, next_keys);
-    if overlapping.is_empty() {
+    let Some(first_next) = next_keys.first().map(|key| key.time) else {
+        return;
+    };
+    // the curve is sorted: the overlap (`find_overlap`) is its keys after the note starts and the last one before
+    let after = inserted_keys.partition_point(|key| key.time <= first_next);
+    // only keys from the note's earliest on move when it's sorted in, the ones before stay where they are
+    let earliest = next_keys.iter().map(|key| key.time).fold(f64::INFINITY, f64::min);
+    if after == inserted_keys.len() {
+        let from = inserted_keys.partition_point(|key| key.time < earliest);
         inserted_keys.append(next_keys);
-        inserted_keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+        inserted_keys[from..].sort_by(|a, b| a.time.total_cmp(&b.time));
         return;
     }
+    let overlap = after.saturating_sub(1);
 
     // the inserted keys get the note's values from before they're changed below
     let original_next_keys = next_keys.clone();
 
     // the old curve's values into the note's keys
     for key in next_keys.iter_mut() {
-        add_curve(key, &overlapping);
+        add_curve(key, &inserted_keys[overlap..]);
     }
 
-    // the note's values into the old keys it overlaps
-    let overlapping_times: Vec<f64> = overlapping.iter().map(|k| k.time).collect();
-    for key in inserted_keys.iter_mut() {
-        if overlapping_times.contains(&key.time) {
-            add_curve(key, &original_next_keys);
-        }
+    // the note's values into the old keys it overlaps, the curve's end from the first of them on
+    let from = inserted_keys.partition_point(|key| key.time < inserted_keys[overlap].time);
+    for key in inserted_keys[from..].iter_mut() {
+        add_curve(key, &original_next_keys);
     }
 
+    let from = inserted_keys.partition_point(|key| key.time < earliest).min(from);
     inserted_keys.append(next_keys);
-    inserted_keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    inserted_keys[from..].sort_by(|a, b| a.time.total_cmp(&b.time));
     inserted_keys.dedup_by(|a, b| (a.time - b.time).abs() < f64::EPSILON);
 }
 
 /// adds `other`'s value at a key to it, its handles tilt by `other`'s slope on each side
 fn add_curve(key: &mut Key, other: &[Key]) {
-    let at = value_at(other, key.time);
-    let (before, after) = (slope(other, key.time, true), slope(other, key.time, false));
+    let (at, before, after) = value_and_slopes(other, key.time);
     key.value += at;
     key.left[1] += at + before * (key.left[0] - key.time);
     key.right[1] += at + after * (key.right[0] - key.time);
