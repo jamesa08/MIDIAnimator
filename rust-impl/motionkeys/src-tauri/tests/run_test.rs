@@ -704,15 +704,32 @@ fn timings_say_what_came_from_the_memo() {
     let (_, _, memo) = run_memo(&root, &groups, "", true, Memo::default());
     let (record, _, _) = run_memo(&root, &groups, "", true, memo);
 
-    // the group node runs its inside again, the node in it is given the same values
-    assert!(!timing(&record, "group-1").cached);
+    // the node in the group is given the same values, so the group node and its input and output came from the memo too
     assert!(timing(&record, "group-1/note_targets-1").cached);
+    assert!(timing(&record, "group-1/group_input-1").cached);
+    assert!(timing(&record, "group-1/group_output-1").cached);
+    assert!(timing(&record, "group-1").cached);
     // the zone and everything inside it come from the memo, so does the viewer after it
     let zone = timing(&record, "for_each_output-1");
     assert_eq!((zone.cached, zone.iterations), (true, None));
     let inside = timing(&record, "targets_for_note-1");
     assert_eq!((inside.cached, inside.iterations, inside.ms), (true, None, 0.0));
     assert!(timing(&record, "viewer-1").cached);
+}
+
+#[test]
+fn a_group_whose_inside_runs_again_isnt_cached() {
+    let (mut root, groups) = group_and_zone();
+    let (_, _, memo) = run_memo(&root, &groups, "", true, Memo::default());
+    let mut map = object_map();
+    map["objects"]["Drum"] = json!({ "bounce": [60] });
+    root.nodes[0] = node("group-1", json!({ "group_id": "targets", "inputs": { "object_map": map } }));
+    let (record, _, _) = run_memo(&root, &groups, "", true, memo);
+
+    assert!(!timing(&record, "group-1/note_targets-1").cached);
+    assert!(!timing(&record, "group-1/group_input-1").cached);
+    assert!(!timing(&record, "group-1/group_output-1").cached);
+    assert!(!timing(&record, "group-1").cached);
 }
 
 #[test]

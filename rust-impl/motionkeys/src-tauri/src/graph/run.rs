@@ -385,7 +385,7 @@ pub struct NodeTiming {
 /// runs the root graph, returns the record and the first error (the rest of the graph still ran)
 pub fn run(ctx: &RunCtx, graph: &Graph) -> (Record, Option<String>) {
     let mut entries = Vec::new();
-    let error = run_graph(ctx, graph, None, "", &Outputs::new(), &mut Vec::new(), &mut Some(&mut entries)).err();
+    let error = run_graph(ctx, graph, None, "", &Outputs::new(), &mut Vec::new(), &mut Some(&mut entries)).0.err();
 
     // JSON for the UI, each value is only turned into JSON once (also across runs)
     let mut memo = ctx.memo.borrow_mut();
@@ -801,8 +801,9 @@ struct Timing {
 
 /// runs a graph and returns what its `group_output` node got (nothing if it has none).
 /// `stack` is the group ids being run, so a group can't run itself.
-/// errors with the first failed node, the rest of the graph still runs and is recorded
-fn run_graph(ctx: &RunCtx, graph: &Graph, group_id: Option<&str>, prefix: &str, group_inputs: &Outputs, stack: &mut Vec<String>, record: &mut Sink) -> Result<Outputs, String> {
+/// errors with the first failed node, the rest of the graph still runs and is recorded.
+/// also true if everything in it came from the memo
+fn run_graph(ctx: &RunCtx, graph: &Graph, group_id: Option<&str>, prefix: &str, group_inputs: &Outputs, stack: &mut Vec<String>, record: &mut Sink) -> (Result<Outputs, String>, bool) {
     let plan = ctx.plan(graph, group_id);
     let runner = Runner {
         ctx,
@@ -813,17 +814,18 @@ fn run_graph(ctx: &RunCtx, graph: &Graph, group_id: Option<&str>, prefix: &str, 
     };
     let mut frame = Frame::new(runner.plan.nodes.len(), None);
     let first_error = runner.run_nodes(None, &mut frame, stack, record, false);
-    runner.add_timings();
+    let all_cached = runner.add_timings();
 
     // the group's outputs are whatever its output node got
     let outputs = match runner.plan.group_output.and_then(|i| frame.slots[i].clone()) {
         Some(Slot::Done(outputs)) => outputs,
         _ => Outputs::new(),
     };
-    match first_error {
+    let outcome = match first_error {
         Some(error) => Err(error),
         None => Ok(outputs),
-    }
+    };
+    (outcome, all_cached)
 }
 
 impl<'a, 'c> Runner<'a, 'c> {
@@ -849,10 +851,18 @@ impl<'a, 'c> Runner<'a, 'c> {
         }
     }
 
-    /// the timings of the nodes that came up go to the run, by path
-    fn add_timings(&self) {
+    /// the timings of the nodes that came up go to the run, by path. true if everything in the graph came from the
+    /// memo: then the group input and output, which only pass values through, did too
+    fn add_timings(&self) -> bool {
         let group = self.prefix.strip_suffix(PATH_SEP).map(str::to_string);
-        for (index, timing) in self.times.take().into_iter().enumerate() {
+        let times = self.times.take();
+
+        // writers a realtime run skipped don't count, nothing ran for them
+        let passes = |index: usize| matches!(self.plan.nodes[index].kind, Kind::GroupInput | Kind::GroupOutput);
+        let mut counted = times.iter().enumerate().filter(|(index, t)| !passes(*index) && t.status.is_some_and(|s| s != Status::Skipped)).peekable();
+        let all_cached = counted.peek().is_some() && counted.all(|(_, t)| t.runs == 0);
+
+        for (index, timing) in times.into_iter().enumerate() {
             let Some(status) = timing.status else {
                 continue;
             };
@@ -862,7 +872,7 @@ impl<'a, 'c> Runner<'a, 'c> {
                 node: self.path(index),
                 node_type: node.node_type.clone(),
                 label: node.label.clone(),
-                cached: timing.runs == 0,
+                cached: timing.runs == 0 || (all_cached && passes(index)),
                 ms: timing.elapsed.as_secs_f64() * 1000.0,
                 status,
                 error: timing.error,
@@ -872,6 +882,7 @@ impl<'a, 'c> Runner<'a, 'c> {
                 own_error: timing.own_error,
             });
         }
+        all_cached
     }
 
     /// runs `order` (already sorted), zones run when their output node comes up.
@@ -1000,7 +1011,10 @@ impl<'a, 'c> Runner<'a, 'c> {
         let (outcome, bad_inputs, cached) = match &node.kind {
             Kind::GroupInput => (Ok(self.group_inputs.clone()), BadInputs::new(), false),
             Kind::GroupOutput => (Ok(values_to_outputs(&inputs)), BadInputs::new(), false),
-            Kind::Group(group_id) => (self.run_group(index, group_id, &inputs, stack, record), BadInputs::new(), false),
+            Kind::Group(group_id) => {
+                let (outcome, cached) = self.run_group(index, group_id, &inputs, stack, record);
+                (outcome, BadInputs::new(), cached)
+            }
             Kind::ZoneEnd => (Err(format!("'{}' isn't part of a for each zone", node.id)), BadInputs::new(), false),
             Kind::Broken(message) => (Err(message.clone()), BadInputs::new(), false),
             Kind::Executor(func) => match self.run_executor(index, *func, &inputs, in_item) {
@@ -1094,11 +1108,13 @@ impl<'a, 'c> Runner<'a, 'c> {
         }
     }
 
-    /// runs a group node's graph with the group node's inputs
-    fn run_group(&self, index: usize, group_id: &str, inputs: &Values, stack: &mut Vec<String>, record: &mut Sink) -> Result<Outputs, String> {
-        let def = self.ctx.groups.get(group_id).ok_or_else(|| format!("node group '{}' doesn't exist", group_id))?;
+    /// runs a group node's graph with the group node's inputs, also true if everything inside came from the memo
+    fn run_group(&self, index: usize, group_id: &str, inputs: &Values, stack: &mut Vec<String>, record: &mut Sink) -> (Result<Outputs, String>, bool) {
+        let Some(def) = self.ctx.groups.get(group_id) else {
+            return (Err(format!("node group '{}' doesn't exist", group_id)), false);
+        };
         if stack.iter().any(|g| g == group_id) {
-            return Err(format!("node group '{}' contains itself", def.name));
+            return (Err(format!("node group '{}' contains itself", def.name)), false);
         }
 
         // a group's inside is only recorded while it's open in the editor (or a group inside it is)
@@ -1112,10 +1128,10 @@ impl<'a, 'c> Runner<'a, 'c> {
         } else {
             None
         };
-        let outcome = run_graph(self.ctx, &def.graph, Some(group_id), &prefix, &values_to_outputs(inputs), stack, &mut inner);
+        let (outcome, all_cached) = run_graph(self.ctx, &def.graph, Some(group_id), &prefix, &values_to_outputs(inputs), stack, &mut inner);
         stack.pop();
         // the inner node that failed has the full message, the group says where to look
-        outcome.map_err(|e| format!("failed inside the group at {}", e))
+        (outcome.map_err(|e| format!("failed inside the group at {}", e)), all_cached)
     }
 
     /// runs a for each zone: the nodes inside once per item, collecting what reaches the zone output
