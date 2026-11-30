@@ -685,21 +685,31 @@ pub fn value_at(keys: &[Key], time: f64) -> f64 {
 
 // whether the segment just before (or just after) `time` moves, a segment moves unless both its keys are at rest
 fn moving_near(keys: &[Key], time: f64, before: bool) -> bool {
-    keys.windows(2).any(|w| {
-        let inside = if before {
-            w[0].time < time && time <= w[1].time
-        } else {
-            w[0].time <= time && time < w[1].time
-        };
-        inside && !(is_rest(w[0].value) && is_rest(w[1].value))
-    })
+    // the keys are sorted, only the segment ending at the first key at (or after) `time` holds it
+    let i = if before {
+        keys.partition_point(|k| k.time < time)
+    } else {
+        keys.partition_point(|k| k.time <= time)
+    };
+    i > 0 && i < keys.len() && !(is_rest(keys[i - 1].value) && is_rest(keys[i].value))
+}
+
+// the first key within f64::EPSILON of `time`, keys are sorted
+fn key_at(keys: &[Key], time: f64) -> Option<&Key> {
+    let i = keys.partition_point(|k| k.time - time <= -f64::EPSILON);
+    keys.get(i).filter(|k| (k.time - time).abs() < f64::EPSILON)
 }
 
 /// whether a curve is in motion at `time`
 /// false where it sits at rest, and on the key where it leaves or comes back to rest
 /// a key at rest in the middle of a motion (a zero crossing) is still in motion
 fn in_motion(keys: &[Key], time: f64) -> bool {
-    !is_rest(value_at(keys, time)) || (moving_near(keys, time, true) && moving_near(keys, time, false))
+    in_motion_at(keys, time, value_at(keys, time))
+}
+
+// `in_motion` with the curve's `value` at `time` known
+fn in_motion_at(keys: &[Key], time: f64, value: f64) -> bool {
+    !is_rest(value) || (moving_near(keys, time, true) && moving_near(keys, time, false))
 }
 
 // index of the first key at or after `start`, keys before it are never touched by a note starting at `start`
@@ -715,52 +725,59 @@ fn extreme_keyframes(inserted_keys: &mut Vec<Key>, next_keys: &mut Vec<Key>, pic
     };
     let split = split_at(inserted_keys, start);
     // the old curve from its last key before the note, that's all that can overlap
-    let old: Vec<Key> = inserted_keys[split.saturating_sub(1)..].to_vec();
+    let old = &inserted_keys[split.saturating_sub(1)..];
 
-    // evaluate both curves at every key time from the start of the note
+    // evaluate both curves at every key time from the start of the note, each once
     let mut times: Vec<f64> = old.iter().map(|k| k.time).filter(|&t| t >= start).chain(next_keys.iter().map(|k| k.time)).collect();
     times.sort_by(f64::total_cmp);
     times.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
+    let values: Vec<(f64, f64)> = times.iter().map(|&t| (value_at(old, t), value_at(next_keys, t))).collect();
 
     // where both are moving and cross between two times the result switches curves, so the crossing gets a key too
     let mut crossings = vec![];
-    for w in times.windows(2) {
+    for (w, v) in times.windows(2).zip(values.windows(2)) {
         let mid = (w[0] + w[1]) / 2.0;
-        if !(in_motion(&old, mid) && in_motion(next_keys, mid)) {
+        if !(in_motion(old, mid) && in_motion(next_keys, mid)) {
             continue;
         }
-        let d0 = value_at(&old, w[0]) - value_at(next_keys, w[0]);
-        let d1 = value_at(&old, w[1]) - value_at(next_keys, w[1]);
+        let d0 = v[0].0 - v[0].1;
+        let d1 = v[1].0 - v[1].1;
         if d0 * d1 < 0.0 {
             crossings.push(w[0] + (w[1] - w[0]) * d0 / (d0 - d1));
         }
     }
-    times.extend(crossings);
-    times.sort_by(f64::total_cmp);
-    times.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
+    let mut all = times.clone();
+    all.extend(crossings);
+    all.sort_by(f64::total_cmp);
+    all.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
 
-    let combined: Vec<Key> = times
+    let combined: Vec<Key> = all
         .iter()
         .map(|&time| {
-            let (old_value, next_value) = (value_at(&old, time), value_at(next_keys, time));
-            let (value, from): (f64, Option<&[Key]>) = match (in_motion(&old, time), in_motion(next_keys, time)) {
+            // a key time's values are known, a crossing's are new
+            let i = times.partition_point(|t| t.total_cmp(&time).is_lt());
+            let (old_value, next_value) = match times.get(i) {
+                Some(t) if t.to_bits() == time.to_bits() => values[i],
+                _ => (value_at(old, time), value_at(next_keys, time)),
+            };
+            let (value, from): (f64, Option<&[Key]>) = match (in_motion_at(old, time, old_value), in_motion_at(next_keys, time, next_value)) {
                 (true, true) => {
                     let value = pick(old_value, next_value);
                     (
                         value,
                         Some(if value == old_value {
-                            &old
+                            old
                         } else {
                             next_keys.as_slice()
                         }),
                     )
                 }
-                (true, false) => (old_value, Some(&old)),
+                (true, false) => (old_value, Some(old)),
                 (false, true) => (next_value, Some(next_keys.as_slice())),
                 (false, false) => (0.0, None),
             };
             // a key of the curve that wins there stays as it is, the keys in between are made
-            match from.and_then(|keys| keys.iter().find(|k| (k.time - time).abs() < f64::EPSILON)) {
+            match from.and_then(|keys| key_at(keys, time)) {
                 Some(key) => key.clone(),
                 None => Key::auto(time, value),
             }
