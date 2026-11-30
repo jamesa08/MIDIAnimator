@@ -8,14 +8,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::midi::MIDINote;
+use crate::scene_generics::AnimCurve;
 use crate::utils::animation::sec_to_frames;
 use crate::utils::expr::{self, compile, Env, ExprError, Program, Value};
 
 /// the frame rate mappers use when there's no scene to take it from
 pub const DEFAULT_FPS: f64 = 24.0;
 
-/// the variables both mappers have, in the order their values are given
-pub const MAPPER_VARS: [&str; 19] = ["x", "frames", "sec", "y", "note", "vel", "dur", "dur_sec", "t", "t_sec", "octave", "pc", "index", "gap", "gap_sec", "prev", "next", "held", "fps"];
+/// the variables both mappers have, in the order their values are given: the key's, the note's, then the curve's
+pub const MAPPER_VARS: [&str; 28] = ["x", "frames", "sec", "y", "note", "vel", "dur", "dur_sec", "t", "t_sec", "octave", "pc", "index", "gap", "gap_sec", "prev", "next", "held", "fps", "start", "end", "start_sec", "end_sec", "lo", "hi", "rest", "off", "ch"];
 
 // where each variable is in MAPPER_VARS
 const X: usize = 0;
@@ -37,9 +38,18 @@ const PREV: usize = 15;
 const NEXT: usize = 16;
 const HELD: usize = 17;
 const FPS: usize = 18;
+const START: usize = 19;
+const END: usize = 20;
+const START_SEC: usize = 21;
+const END_SEC: usize = 22;
+const LO: usize = 23;
+const HI: usize = 24;
+const REST: usize = 25;
+const OFF: usize = 26;
+const CH: usize = 27;
 
 // the variables that change with the scene's fps
-const FRAME_VARS: [&str; 6] = ["x", "frames", "dur", "t", "gap", "fps"];
+const FRAME_VARS: [&str; 8] = ["x", "frames", "dur", "t", "gap", "fps", "start", "end"];
 
 // MARK: - Mappers
 
@@ -126,6 +136,8 @@ impl NoteVars {
         values[NEXT] = Value::Int(-1);
         values[HELD] = Value::Int(1);
         values[FPS] = Value::Float(fps);
+        values[OFF] = Value::Int(0);
+        values[CH] = Value::from("");
         Self {
             values,
         }
@@ -165,6 +177,20 @@ impl NoteVars {
         vars
     }
 
+    /// the curve the next keys are on
+    pub fn set_curve(&mut self, curve: &CurveVars, fps: f64) {
+        let v = &mut self.values;
+        v[START] = Value::Float(sec_to_frames(curve.start, fps));
+        v[END] = Value::Float(sec_to_frames(curve.end, fps));
+        v[START_SEC] = Value::Float(curve.start);
+        v[END_SEC] = Value::Float(curve.end);
+        v[LO] = Value::Float(curve.lo);
+        v[HI] = Value::Float(curve.hi);
+        v[REST] = Value::Float(curve.rest);
+        v[OFF] = Value::from(curve.off);
+        v[CH] = curve.channel.clone();
+    }
+
     /// the key's time (seconds, relative to the curve) and value
     pub fn set_key(&mut self, time: f64, value: f64, fps: f64) {
         let frames = sec_to_frames(time, fps);
@@ -172,6 +198,41 @@ impl NoteVars {
         self.values[FRAMES] = Value::Float(frames);
         self.values[SEC] = Value::Float(time);
         self.values[Y] = Value::Float(value);
+    }
+}
+
+/// a curve's mapper variables, worked out once for the curve: its keys before any mapping, which side it plays on and
+/// its channel. times are seconds relative to the curve like its keys, frames are worked out with the fps of the run
+#[derive(Debug, Clone)]
+pub struct CurveVars {
+    /// the first and last key times
+    pub start: f64,
+    pub end: f64,
+    /// the lowest and highest key values
+    pub lo: f64,
+    pub hi: f64,
+    /// the first key's value
+    pub rest: f64,
+    /// a note off curve
+    pub off: bool,
+    /// the channel id as the bridge sent it
+    pub channel: Value,
+}
+
+impl CurveVars {
+    pub fn new(curve: &AnimCurve, off: bool) -> Self {
+        let (first, last) = (curve.keys.first(), curve.keys.last());
+        let lo = curve.keys.iter().map(|k| k.value).reduce(f64::min);
+        let hi = curve.keys.iter().map(|k| k.value).reduce(f64::max);
+        Self {
+            start: first.map_or(0.0, |k| k.time),
+            end: last.map_or(0.0, |k| k.time),
+            lo: lo.unwrap_or_default(),
+            hi: hi.unwrap_or_default(),
+            rest: first.map_or(0.0, |k| k.value),
+            off,
+            channel: Value::from(curve.channel.as_str()),
+        }
     }
 }
 

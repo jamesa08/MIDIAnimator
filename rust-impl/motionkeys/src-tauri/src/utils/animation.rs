@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::midi::MIDINote;
 use crate::scene_generics::AnimCurve;
 use crate::utils::curve::{auto_handles, evaluate, slope, sort_keys, Key};
-use crate::utils::mapper::{Mappers, NoteContext, NoteVars};
+use crate::utils::mapper::{CurveVars, Mappers, NoteContext, NoteVars};
 use crate::utils::momentum::{momentum_keys, MomentumNote, SAME_HIT};
 
 pub fn sec_to_frames(seconds: f64, fps: f64) -> f64 {
@@ -76,10 +76,11 @@ fn default_use_anchor_value() -> bool {
     true
 }
 
-/// a generator's compiled mappers, shared by its copies. made the first time they're needed, a generator read from JSON
-/// compiles them again. copies are always equal, the mappers they come from are compared
+/// a generator's compiled mappers and its curves' mapper variables (note on, note off), shared by its copies. made the
+/// first time they're needed, a generator read from JSON makes them again. copies are always equal, the mappers and
+/// curves they come from are compared
 #[derive(Clone, Default)]
-pub struct CompiledMappers(Arc<OnceLock<Result<Mappers, String>>>);
+pub struct CompiledMappers(Arc<OnceLock<Result<Mappers, String>>>, Arc<OnceLock<[Vec<CurveVars>; 2]>>);
 
 impl PartialEq for CompiledMappers {
     fn eq(&self, _: &Self) -> bool {
@@ -97,6 +98,11 @@ impl AnimationGenerator {
     /// the time and amplitude mappers, compiled the first time. an error names the mapper
     pub fn mappers(&self) -> Result<&Mappers, String> {
         self.compiled.0.get_or_init(|| Mappers::compile(&self.time_mapper, &self.amplitude_mapper)).as_ref().map_err(String::clone)
+    }
+
+    /// the mapper variables of each note on and note off curve, in that order, worked out the first time
+    pub fn curve_vars(&self) -> &[Vec<CurveVars>; 2] {
+        self.compiled.1.get_or_init(|| [(&self.note_on_keyframes, false), (&self.note_off_keyframes, true)].map(|(curves, off)| curves.iter().map(|curve| CurveVars::new(curve, off)).collect()))
     }
 }
 
@@ -329,6 +335,7 @@ pub fn note_curve_keys(object: &str, gen: &AnimationGenerator, note: &MIDINote, 
     let mappers = gen.mappers()?;
     // the note's mapper variables, held looks at the whole track so it's only counted when it's used
     let mut vars = (!mappers.is_identity()).then(|| NoteVars::new(note, ctx, mappers.uses("held")));
+    let curve_vars = vars.is_some().then(|| gen.curve_vars());
 
     // note on and note off curves on the same channel play on the same curve
     let mut channels: BTreeMap<&str, Vec<Key>> = BTreeMap::new();
@@ -337,7 +344,11 @@ pub fn note_curve_keys(object: &str, gen: &AnimationGenerator, note: &MIDINote, 
     // anchor points are in frames, the note's times are seconds
     let fps = ctx.fps();
     for (on, curves, offset) in [(true, &gen.note_on_keyframes, note.time_on + gen.note_on_anchor_point / fps), (false, &gen.note_off_keyframes, note.time_off + gen.note_off_anchor_point / fps)] {
-        for curve in curves {
+        for (index, curve) in curves.iter().enumerate() {
+            // the curve's own variables, for its keys and momentum's points on it
+            if let (Some(vars), Some(curve_vars)) = (vars.as_mut(), curve_vars) {
+                vars.set_curve(&curve_vars[usize::from(!on)][index], fps);
+            }
             // seconds, not frames, so timing follows the music rather than frame numbers
             let keys = note_keyframes(curve, offset, note.velocity, gen.velocity_intensity, mappers, vars.as_mut(), ctx.fps())?;
             if let (true, Some(windup), Some(recoil), false) = (on, gen.overlap_windup, gen.overlap_recoil, curve.keys.is_empty()) {
@@ -400,7 +411,13 @@ fn note_keyframes(curve: &AnimCurve, offset: f64, velocity: u8, velocity_intensi
     let mut keys = Vec::with_capacity(curve.keys.len());
     for key in &curve.keys {
         let [time, value] = map([key.time, key.value])?;
-        keys.push(Key::with_handles(time, value, key.interpolation, map(key.left)?, map(key.right)?));
+        let (mut left, mut right) = (map(key.left)?, map(key.right)?);
+        // a time mapper that turns the curve around puts each handle on the other side, they swap back like blender's
+        // keyframe sort swaps them
+        if left[0] > time && right[0] < time {
+            std::mem::swap(&mut left, &mut right);
+        }
+        keys.push(Key::with_handles(time, value, key.interpolation, left, right));
     }
     Ok(keys)
 }

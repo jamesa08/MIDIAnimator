@@ -4,7 +4,10 @@
 // functions the caller gives and the compiled `Program` is evaluated as many times as needed.
 //
 // nothing here panics, every problem is an `ExprError`: a kind, a short message and the characters it's about. python
-// syntax that isn't supported (strings, lambda, comprehensions, ...) says "not supported: ...".
+// syntax that isn't supported (lambda, comprehensions, f-strings, ...) says "not supported: ...".
+//
+// strings are kept small, they're there to compare names like a channel id: literals, string variables, ==, !=, in, not
+// in and truthiness. anything else done with one (arithmetic, <, functions, indexing) is a type error
 //
 // grammar, lowest precedence first (python's):
 //   expr        := or_test ['if' or_test 'else' expr]
@@ -19,9 +22,10 @@
 //   primary     := atom (call | index)*
 //   call        := '(' [expr (',' expr)* [',']] ')'
 //   index       := '[' expr ']'
-//   atom        := number | name | 'math' '.' name | 'True' | 'False' | 'None'
+//   atom        := number | string | name | 'math' '.' name | 'True' | 'False' | 'None'
 //                | '(' expr ')' | '(' [expr ','] ... ')' (tuple) | '[' [expr (',' expr)* [',']] ']'
 //   number      := 3 | 0.5 | .5 | 1e-3 | 1_000 | 0x1f | 0o17 | 0b101
+//   string      := 'text' | "text", with the escapes \\ \' \" \n \t
 //
 // the language is meant to stay stable, tests/fixtures/expr_corpus.txt lists expressions and what they give. a change
 // that breaks one of them breaks what users wrote
@@ -152,6 +156,7 @@ pub enum Value {
     Seq(Arc<[Value]>, bool),
     /// range(start, stop, step), never materialized
     Range(i64, i64, i64),
+    Str(Arc<str>),
     None,
 }
 
@@ -173,6 +178,12 @@ impl From<bool> for Value {
     }
 }
 
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        Value::Str(value.into())
+    }
+}
+
 impl Value {
     /// python's name for the type, for error messages
     pub fn type_name(&self) -> &'static str {
@@ -182,6 +193,7 @@ impl Value {
             Value::Seq(_, false) => "list",
             Value::Seq(_, true) => "tuple",
             Value::Range(..) => "range",
+            Value::Str(_) => "str",
             Value::None => "NoneType",
         }
     }
@@ -202,6 +214,7 @@ impl Value {
             Value::Float(f) => *f != 0.0,
             Value::Seq(items, _) => !items.is_empty(),
             Value::Range(start, stop, step) => range_len(*start, *stop, *step) > 0,
+            Value::Str(text) => !text.is_empty(),
             Value::None => false,
         }
     }
@@ -226,9 +239,35 @@ impl fmt::Display for Value {
             }
             Value::Range(start, stop, 1) => write!(f, "range({}, {})", start, stop),
             Value::Range(start, stop, step) => write!(f, "range({}, {}, {})", start, stop, step),
+            Value::Str(text) => write!(f, "{}", format_str(text)),
             Value::None => write!(f, "None"),
         }
     }
+}
+
+/// a string the way python's repr writes it: in single quotes, unless it has one and no double quote
+pub fn format_str(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// a float the way python's repr writes it, close enough for messages: always with a point or an exponent
@@ -859,6 +898,7 @@ impl CmpOp {
 fn equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Seq(x, xt), Value::Seq(y, yt)) => xt == yt && x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| equal(a, b)),
         (Value::Range(a1, a2, a3), Value::Range(b1, b2, b3)) => {
             let (na, nb) = (range_len(*a1, *a2, *a3), range_len(*b1, *b2, *b3));
@@ -872,10 +912,14 @@ fn equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-// whether `item` is in a list, tuple or range
+// whether `item` is in a list, tuple or range, or a string in a string
 fn contains(container: &Value, item: &Value) -> Result<bool, Fail> {
     match container {
         Value::Seq(items, _) => Ok(items.iter().any(|v| equal(v, item))),
+        Value::Str(text) => match item {
+            Value::Str(part) => Ok(text.contains(&**part)),
+            other => Err(type_fail(format!("'in <string>' requires string as left operand, not {}", other.type_name()))),
+        },
         Value::Range(start, stop, step) => {
             // a float is in a range when it's a whole number that is
             let i = match item {
@@ -925,6 +969,7 @@ fn compare(op: CmpOp, a: &Value, b: &Value) -> Result<bool, Fail> {
 enum Tok {
     Int(i64),
     Float(f64),
+    Str(String),
     Name(String),
     /// an operator or punctuation, `(`, `**`, `,`, ...
     Op(&'static str),
@@ -976,9 +1021,11 @@ fn tokenize(chars: &[char]) -> Result<Vec<Token>, ExprError> {
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            // a quote right after a name is a prefixed string, f"..." or r'...'
+            // a quote right after a prefix is a prefixed string, f"..." or r'...'. after any other name it's a syntax error
             if chars.get(i).is_some_and(|q| *q == '"' || *q == '\'') {
-                return Err(error(ErrorKind::Unsupported, Span::new(start, i + 1), "not supported: strings"));
+                if let Some(what) = string_prefix(&chars[start..i]) {
+                    return Err(error(ErrorKind::Unsupported, Span::new(start, i + 1), format!("not supported: {}", what)));
+                }
             }
             tokens.push(Token {
                 tok: Tok::Name(chars[start..i].iter().collect()),
@@ -987,9 +1034,23 @@ fn tokenize(chars: &[char]) -> Result<Vec<Token>, ExprError> {
             continue;
         }
 
+        // a string in single or double quotes
+        if c == '"' || c == '\'' {
+            let (text, end) = string(chars, i)?;
+            // python joins strings written next to each other, this language doesn't
+            if tokens.last().is_some_and(|t| matches!(t.tok, Tok::Str(_))) {
+                return Err(error(ErrorKind::Unsupported, Span::new(start, end), "not supported: implicit string concatenation"));
+            }
+            tokens.push(Token {
+                tok: Tok::Str(text),
+                span: Span::new(start, end),
+            });
+            i = end;
+            continue;
+        }
+
         // things python has that don't belong in a single line expression here
         match c {
-            '"' | '\'' => return Err(error(ErrorKind::Unsupported, Span::new(i, i + 1), "not supported: strings")),
             '\n' | '\r' => return Err(error(ErrorKind::Unsupported, Span::new(i, i + 1), "not supported: line breaks")),
             '\\' => return Err(error(ErrorKind::Unsupported, Span::new(i, i + 1), "not supported: backslashes")),
             _ => {}
@@ -1011,6 +1072,61 @@ fn tokenize(chars: &[char]) -> Result<Vec<Token>, ExprError> {
         span: Span::new(chars.len(), chars.len()),
     });
     Ok(tokens)
+}
+
+// what a string prefix (python's r, u, f, b, t and their pairs, any case) makes, for its error. `None` for a name that
+// isn't one
+fn string_prefix(name: &[char]) -> Option<&'static str> {
+    let prefix: String = name.iter().collect::<String>().to_ascii_lowercase();
+    if !["r", "u", "f", "b", "t", "br", "rb", "fr", "rf", "tr", "rt"].contains(&prefix.as_str()) {
+        return None;
+    }
+    Some(if prefix.contains('f') {
+        "f-strings"
+    } else if prefix.contains('t') {
+        "template strings"
+    } else if prefix.contains('b') {
+        "bytes"
+    } else if prefix.contains('r') {
+        "raw strings"
+    } else {
+        "string prefixes"
+    })
+}
+
+// reads a string starting at the quote at `start`, gives its text and where it ends. only the escapes \\ \' \" \n \t
+fn string(chars: &[char], start: usize) -> Result<(String, usize), ExprError> {
+    let quote = chars[start];
+    // '''...''' and """..."""
+    if chars.get(start + 1) == Some(&quote) && chars.get(start + 2) == Some(&quote) {
+        return Err(error(ErrorKind::Unsupported, Span::new(start, start + 3), "not supported: triple-quoted strings"));
+    }
+    let unterminated = |end: usize| error(ErrorKind::Syntax, Span::new(start, end), "unterminated string");
+    let mut text = String::new();
+    let mut i = start + 1;
+    loop {
+        match chars.get(i) {
+            None | Some('\n' | '\r') => return Err(unterminated(i)),
+            Some(c) if *c == quote => return Ok((text, i + 1)),
+            Some('\\') => {
+                let escaped = match chars.get(i + 1) {
+                    Some('\\') => '\\',
+                    Some('\'') => '\'',
+                    Some('"') => '"',
+                    Some('n') => '\n',
+                    Some('t') => '\t',
+                    None | Some('\n' | '\r') => return Err(unterminated(i + 1)),
+                    Some(other) => return Err(error(ErrorKind::Unsupported, Span::new(i, i + 2), format!("not supported: \\{} in a string", other))),
+                };
+                text.push(escaped);
+                i += 2;
+            }
+            Some(c) => {
+                text.push(*c);
+                i += 1;
+            }
+        }
+    }
 }
 
 // reads a number starting at `start`, python's rules: underscores only between digits, no leading zeros on whole
@@ -1180,6 +1296,7 @@ impl<'a> Parser<'a> {
             Tok::End => "the end".to_string(),
             Tok::Int(i) => format!("'{}'", i),
             Tok::Float(f) => format!("'{}'", format_float(*f)),
+            Tok::Str(s) => format_str(s),
             Tok::Name(n) => format!("'{}'", n),
             Tok::Op(op) => format!("'{}'", op),
         };
@@ -1450,6 +1567,10 @@ impl<'a> Parser<'a> {
             Tok::Float(f) => {
                 self.advance();
                 self.node(Kind::Const(Value::Float(f)), span)
+            }
+            Tok::Str(s) => {
+                self.advance();
+                self.node(Kind::Const(Value::from(s.as_str())), span)
             }
             Tok::Name(name) => {
                 match name.as_str() {
@@ -1783,7 +1904,11 @@ impl Compiler<'_, '_> {
                 if let Some(function) = self.env.function(name) {
                     return Ok(function);
                 }
-                if self.env.vars.contains(&name.as_str()) || CONSTANTS.iter().any(|(n, _)| n == name) {
+                // a variable can be a string, a constant is always a number
+                if self.env.vars.contains(&name.as_str()) {
+                    return Err(error(ErrorKind::Type, callee.span, format!("'{}' is a variable, not a function", name)));
+                }
+                if CONSTANTS.iter().any(|(n, _)| n == name) {
                     return Err(error(ErrorKind::Type, callee.span, format!("'{}' is a number, not a function", name)));
                 }
                 let functions: Vec<&str> = self.env.functions.iter().chain(BUILTINS.iter()).map(|f| f.name).collect();

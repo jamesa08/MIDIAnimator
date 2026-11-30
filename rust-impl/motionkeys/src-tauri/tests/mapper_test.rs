@@ -10,7 +10,8 @@ use motionkeys::graph::executors::animation::animation_generator;
 use motionkeys::graph::executors::io::Inputs;
 use motionkeys::midi::MIDINote;
 use motionkeys::utils::animation::{combine_curve_keys, note_curve_keys, AnimationGenerator, BlendKeyframe};
-use motionkeys::utils::mapper::NoteContext;
+use motionkeys::utils::curve::{evaluate, Key};
+use motionkeys::utils::mapper::{check_expression, mapper_variables, Mappers, NoteContext};
 use motionkeys::utils::note_table::{self, Fallback, NoteTable};
 
 // MARK: - Helpers
@@ -248,4 +249,197 @@ fn a_mapper_saved_inside_an_object_reads_its_expression() {
     // how the mappers were saved for a while
     let gen = generator(json!({ "amplitude_mapper": { "mode": "expression", "rows": [], "expression": "y * 2" } })).unwrap();
     assert_eq!(gen.amplitude_mapper, "y * 2");
+}
+
+// MARK: - Curve variables
+
+// a bezier curve on rotation_euler[2] that doesn't start at 0: 0.5 at 0.1 s, up to 1 at 0.25 s, down to 0.25 at 0.5 s,
+// with handles that aren't on their keys
+fn bezier() -> Value {
+    json!({ "channel": "rotation_euler[2]", "keys": [[0.1, 0.5, "bezier", 0.05, 0.5, 0.15, 0.7], [0.25, 1.0, "bezier", 0.2, 1.0, 0.3, 1.0], [0.5, 0.25, "bezier", 0.45, 0.25, 0.55, 0.25]] })
+}
+
+// a step curve on location[0]: 2 at 0.2 s, -1 at 0.4 s, 3 at 0.6 s
+fn steps() -> Value {
+    json!({ "channel": "location[0]", "keys": [[0.2, 2.0, "constant"], [0.4, -1.0, "constant"], [0.6, 3.0, "constant"]] })
+}
+
+// each channel's keys for one note on its own
+fn note_keys(gen: &AnimationGenerator, n: &MIDINote, fps: Option<f64>) -> Result<Vec<(String, Vec<Key>)>, String> {
+    let notes = [n.clone()];
+    let ctx = NoteContext {
+        notes: &notes,
+        index: Some(0),
+        fps,
+    };
+    Ok(note_curve_keys("Cymbal", gen, n, &ctx)?.into_iter().map(|c| (c.channel, c.keyframes)).collect())
+}
+
+fn round(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+// each key's time and value, rounded
+fn points(keys: &[Key]) -> Vec<(f64, f64)> {
+    keys.iter().map(|k| (round(k.time), round(k.value))).collect()
+}
+
+// the values every key of every curve gets from an amplitude mapper, by channel
+fn mapped_values(curves: Value, off_curves: Value, amplitude: &str, fps: Option<f64>) -> Vec<(String, Vec<f64>)> {
+    let gen = generator(json!({ "note_on_keyframes": curves, "note_off_keyframes": off_curves, "amplitude_mapper": amplitude })).unwrap();
+    let keys = note_keys(&gen, &note(60, 127, 1.0, 2.0), fps).unwrap();
+    keys.into_iter().map(|(channel, keys)| (channel, keys.iter().map(|k| round(k.value)).collect())).collect()
+}
+
+#[test]
+fn curve_variables_on_a_bezier_and_a_step_curve() {
+    // the bezier plays on note on, the steps on note off: every key of a curve sees its curve's values
+    let each = |var: &str, fps: Option<f64>| -> (f64, f64) {
+        let channels = mapped_values(json!([bezier()]), json!([steps()]), var, fps);
+        let one = |channel: &str| {
+            let values = &channels.iter().find(|(c, _)| c == channel).unwrap().1;
+            assert!(values.iter().all(|v| *v == values[0]), "{}: {} isn't the same on every key: {:?}", var, channel, values);
+            values[0]
+        };
+        (one("rotation_euler[2]"), one("location[0]"))
+    };
+    // first and last key times, in frames like x and in seconds
+    assert_eq!(each("start", Some(30.0)), (3.0, 6.0));
+    assert_eq!(each("end", Some(30.0)), (15.0, 18.0));
+    assert_eq!(each("start", Some(24.0)), (2.4, 4.8));
+    assert_eq!(each("end", None), (12.0, 14.4));
+    assert_eq!(each("start_sec", Some(30.0)), (0.1, 0.2));
+    assert_eq!(each("end_sec", Some(30.0)), (0.5, 0.6));
+    // lowest and highest key values (not handles: the bezier's right handle goes to 0.7 but its keys stay 0.25 to 1), first key's value
+    assert_eq!(each("lo", None), (0.25, -1.0));
+    assert_eq!(each("hi", None), (1.0, 3.0));
+    assert_eq!(each("rest", None), (0.5, 2.0));
+    // which side the curve plays on
+    assert_eq!(each("off", None), (0.0, 1.0));
+}
+
+#[test]
+fn curve_variables_are_the_keys_before_mapping() {
+    // the time mapper doubles every time, the amplitude mapper still sees the curve's own start and end
+    let gen = generator(json!({ "note_on_keyframes": [bezier()], "time_mapper": "x * 2", "amplitude_mapper": "end - start" })).unwrap();
+    let keys = note_keys(&gen, &note(60, 127, 0.0, 0.1), Some(30.0)).unwrap();
+    assert_eq!(points(&keys[0].1), vec![(0.2, 12.0), (0.5, 12.0), (1.0, 12.0)]);
+}
+
+#[test]
+fn curve_variables_are_worked_out_once_per_curve() {
+    let gen = generator(json!({ "note_on_keyframes": [bezier(), steps()], "amplitude_mapper": "hi" })).unwrap();
+    let vars = gen.curve_vars();
+    // the same for every note and every copy of the generator
+    assert!(std::ptr::eq(vars, gen.curve_vars()));
+    assert!(std::ptr::eq(vars, gen.clone().curve_vars()));
+    assert_eq!((vars[0].len(), vars[1].len()), (2, 0));
+    assert_eq!((vars[0][1].lo, vars[0][1].hi, vars[0][1].rest, vars[0][1].off), (-1.0, 3.0, 2.0, false));
+}
+
+#[test]
+fn start_and_end_follow_the_scene_fps() {
+    // frames change with the fps, so they warn when there's no scene like x does. seconds don't
+    assert!(Mappers::compile("", "y + end").unwrap().needs_fps());
+    assert!(Mappers::compile("", "y + start").unwrap().needs_fps());
+    assert!(!Mappers::compile("", "y + end_sec + lo + hi + rest + off").unwrap().needs_fps());
+}
+
+#[test]
+fn reverse_with_end_minus_x() {
+    let gen = generator(json!({ "note_on_keyframes": [bezier()], "time_mapper": "end - x" })).unwrap();
+    let keys = note_keys(&gen, &note(60, 127, 1.0, 1.1), Some(24.0)).unwrap().remove(0).1;
+    // end is the last key, frame 12: the last key goes to the curve's start, the first to 0.4 s (12 - 2.4 frames)
+    assert_eq!(points(&keys), vec![(1.0, 0.25), (1.25, 1.0), (1.4, 0.5)]);
+    // each handle comes back on its own side of its key, swapped like blender's keyframe sort swaps them
+    let handles: Vec<[(f64, f64); 2]> = keys.iter().map(|k| [(round(k.left[0]), round(k.left[1])), (round(k.right[0]), round(k.right[1]))]).collect();
+    assert_eq!(handles, vec![[(0.95, 0.25), (1.05, 0.25)], [(1.2, 1.0), (1.3, 1.0)], [(1.35, 0.7), (1.45, 0.5)]]);
+    for k in &keys {
+        assert!(k.left[0] <= k.time && k.time <= k.right[0], "{:?}", k);
+    }
+    // so the bezier is the same curve backwards
+    let original = generator(json!({ "note_on_keyframes": [bezier()] })).unwrap();
+    let original = note_keys(&original, &note(60, 127, 1.0, 1.1), Some(24.0)).unwrap().remove(0).1;
+    for step in 0..=40 {
+        let t = 1.0 + 0.4 * step as f64 / 40.0;
+        let (got, want) = (evaluate(&keys, t).unwrap(), evaluate(&original, 1.0 + 0.5 - (t - 1.0)).unwrap());
+        assert!((got - want).abs() < 1e-5, "at {} s: {} reversed, {} forwards", t, got, want);
+    }
+}
+
+#[test]
+fn reverse_a_step_curve() {
+    // the keys turn around and keep their own interpolation, each still holds its value until the next key, like
+    // mirroring keys in blender
+    let gen = generator(json!({ "note_on_keyframes": [steps()], "time_mapper": "end - x" })).unwrap();
+    let keys = note_keys(&gen, &note(60, 127, 0.0, 0.1), Some(24.0)).unwrap().remove(0).1;
+    assert_eq!(points(&keys), vec![(0.0, 3.0), (0.2, -1.0), (0.4, 2.0)]);
+}
+
+#[test]
+fn scale_around_the_rest_value() {
+    // halfway between the first key's value and each key's, handles too
+    let gen = generator(json!({ "note_on_keyframes": [bezier()], "amplitude_mapper": "rest + (y - rest) * 0.5" })).unwrap();
+    let keys = note_keys(&gen, &note(60, 127, 0.0, 0.1), None).unwrap().remove(0).1;
+    assert_eq!(keys.iter().map(|k| round(k.value)).collect::<Vec<_>>(), vec![0.5, 0.75, 0.375]);
+    assert_eq!(round(keys[0].right[1]), 0.6);
+}
+
+#[test]
+fn normalize_to_zero_to_one() {
+    let channels = mapped_values(json!([bezier()]), json!([]), "(y - lo) / (hi - lo)", None);
+    assert_eq!(channels[0].1, vec![round(1.0 / 3.0), 1.0, 0.0]);
+    // a flat curve divides by zero, like any other division by zero
+    let flat = json!([{ "channel": "location[2]", "keys": [key(0.0, 1.0), key(0.5, 1.0)] }]);
+    let gen = generator(json!({ "note_on_keyframes": flat, "amplitude_mapper": "(y - lo) / (hi - lo)" })).unwrap();
+    assert_eq!(note_keys(&gen, &note(60, 127, 0.0, 0.1), None).unwrap_err(), "Amplitude Mapper: division by zero (note 60, key at frame 0)");
+}
+
+#[test]
+fn off_splits_note_on_and_note_off_curves() {
+    // both curves on one channel: only the note off keys are halved
+    let release = json!([{ "channel": "location[2]", "keys": [key(0.0, 1.0), key(0.25, 0.0)] }]);
+    let gen = generator(json!({ "note_off_keyframes": release, "amplitude_mapper": "y * 0.5 if off else y" })).unwrap();
+    let keys = note_keys(&gen, &note(60, 127, 0.0, 2.0), None).unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(points(&keys[0].1), vec![(0.0, 0.0), (0.1, 1.0), (0.5, 0.0), (2.0, 0.5), (2.25, 0.0)]);
+}
+
+#[test]
+fn ch_picks_channels() {
+    // == changes only the channel named
+    let channels = mapped_values(json!([bezier(), hit()[0]]), json!([]), "y * 0.5 if ch == \"rotation_euler[2]\" else y", None);
+    assert_eq!(channels, vec![("location[2]".to_string(), vec![0.0, 1.0, 0.0]), ("rotation_euler[2]".to_string(), vec![0.25, 0.5, 0.125])]);
+    // in keeps the channels listed
+    let channels = mapped_values(json!([steps(), hit()[0]]), json!([]), "y if ch in ['location[0]', 'location[1]'] else 0", None);
+    assert_eq!(channels, vec![("location[0]".to_string(), vec![2.0, -1.0, 3.0]), ("location[2]".to_string(), vec![0.0, 0.0, 0.0])]);
+    // a channel id is compared as the bridge sent it, a custom property's included
+    let prop = json!([{ "channel": "[\"name\"]", "keys": [key(0.0, 4.0)] }]);
+    assert_eq!(mapped_values(prop, json!([]), "1 if ch == '[\"name\"]' else 0", None)[0].1, vec![1.0]);
+    // the fields know ch, a string can't be a mapper's result
+    assert_eq!(check_expression("y * 0.5 if ch == \"rotation_euler[2]\" else y".to_string(), mapper_variables().iter().map(|v| v.to_string()).collect()), None);
+    let gen = generator(json!({ "amplitude_mapper": "ch" })).unwrap();
+    assert_eq!(note_keys(&gen, &note(60, 127, 0.0, 0.1), None).unwrap_err(), "Amplitude Mapper: result is str, not a number (note 60, key at frame 0)");
+}
+
+#[test]
+fn momentum_points_map_with_the_curve_variables() {
+    // the windup 2 frames before the hit and the recoil 3 after go through the time mapper with their curve's variables
+    let base = json!({ "animation_overlap": "momentum", "overlap_windup": -2.0, "overlap_recoil": 3.0 });
+    let mut moved = base.clone();
+    moved["time_mapper"] = json!("x + end if ch == 'location[2]' and not off else x");
+    let n = note(60, 127, 1.0, 1.1);
+    let phases = |inputs: Value| {
+        let gen = generator(inputs).unwrap();
+        let notes = [n.clone()];
+        let ctx = NoteContext {
+            notes: &notes,
+            index: Some(0),
+            fps: Some(24.0),
+        };
+        note_curve_keys("Cymbal", &gen, &n, &ctx).unwrap()[0].phases.unwrap().map(round)
+    };
+    assert_eq!(phases(base), [round(1.0 - 2.0 / 24.0), round(1.0 + 3.0 / 24.0)]);
+    // end is frame 12 (0.5 s), the points move with the keys
+    assert_eq!(phases(moved), [round(1.5 - 2.0 / 24.0), round(1.5 + 3.0 / 24.0)]);
 }

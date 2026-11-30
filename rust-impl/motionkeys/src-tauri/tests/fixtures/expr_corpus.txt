@@ -1,7 +1,7 @@
 # MotionKeys expression corpus (src/utils/expr.rs). every line: an expression, " => ", then what it gives: a number
 # as python writes it (3 is an int, 3.0 a float) or "error <kind>". the results are python's, and changing one of them
 # is a breaking change: users' expressions would give something else.
-# variables: x=12.5 y=0.8 note=46 vel=100 i=-3 z=0
+# variables: x=12.5 y=0.8 note=46 vel=100 i=-3 z=0 ch="rotation_euler[2]"
 
 # what users already write
 y if note == 46 else 0 => 0.8
@@ -337,8 +337,115 @@ x if note => error syntax
 not => error syntax
 note not 5 => error syntax
 
+# strings: compared, tested with in, true when not empty
+'a' => error not_a_number
+ch => error not_a_number
+"a" if 1 else 0 => error not_a_number
+["a"][0] => error not_a_number
+"a" == "a" => 1
+'a' == "a" => 1
+"a" == "b" => 0
+"a" != "b" => 1
+"a" == 1 => 0
+"1" == 1 => 0
+"a" != None => 1
+ch == "rotation_euler[2]" => 1
+ch == 'rotation_euler[2]' => 1
+ch != "location[0]" => 1
+y * 0.5 if ch == "rotation_euler[2]" else y => 0.4
+y if ch in ["location[0]", "location[1]"] else 0 => 0
+x if ch == "rotation_euler[2]" else 0 => 12.5
+ch in ["location[0]", "rotation_euler[2]"] => 1
+ch not in ["location[0]", "location[1]"] => 1
+ch in ("rotation_euler[2]",) => 1
+"rotation" in ch => 1
+"[2]" in ch => 1
+"" in ch => 1
+"location" in ch => 0
+"euler" not in ch => 0
+"a" in "" => 0
+1 in ["1"] => 0
+"a" in [1, 2] => 0
+"a" in range(3) => 0
+bool("") => 0
+bool("a") => 1
+bool(ch) => 1
+not "" => 1
+not ch => 0
+1 if "" else 2 => 2
+1 if " " else 2 => 1
+"" or 3 => 3
+"a" and 3 => 3
+"" and 3 => error not_a_number
+("a" if ch else "b") == "a" => 1
+["a", "b"] == ["a", "b"] => 1
+["a", 1] == ["a", 1.0] => 1
+("a", "b") == ["a", "b"] => 0
+len(["a", "b"]) => 2
+["a", "b"][1] == "b" => 1
+'it\'s' == "it's" => 1
+"say \"hi\"" == 'say "hi"' => 1
+"a\\b" == 'a\\b' => 1
+"\\" in "a\\b" => 1
+"a\nb" != "a b" => 1
+"\t" == '\t' => 1
+'"' in 'a"b' => 1
+"#" == "#" => 1
+"a # b" != "a" => 1
+1 + 2 if "x" else 0 => 3
+
+# strings: anything else done with them is a type error
+"a" * 1.5 => error type
+"a" - 1 => error type
+1 + "a" => error type
+"a" + 1 => error type
+"a" / 2 => error type
+"a" // 2 => error type
+"a" % 2 => error type
+"a" ** 2 => error type
+-"a" => error type
++"a" => error type
+"a" < 1 => error type
+1 >= "a" => error type
+1 in "abc" => error type
+"a" in 5 => error type
+abs("a") => error type
+round("a") => error type
+sqrt("a") => error type
+math.floor(ch) => error type
+min("a", 1) => error type
+sum(["a"]) => error type
+clamp("a", 0, 1) => error type
+lerp("a", "b", 1) => error type
+range("a") => error type
+[1]["a"] => error type
+ch(1) => error type
+
+# strings: python has these, this language doesn't
+r"a" => error unsupported
+R"a" => error unsupported
+b"a" => error unsupported
+rb"a" => error unsupported
+F"{x}" => error unsupported
+u"a" => error unsupported
+t"{x}" => error unsupported
+'''a''' => error unsupported
+"""a""" => error unsupported
+"a" "b" => error unsupported
+"\x41" => error unsupported
+"\r" => error unsupported
+"\0" => error unsupported
+"a".upper() => error unsupported
+
+# strings: not python
+"abc => error syntax
+'abc => error syntax
+"a\" => error syntax
+"a' => error syntax
+abc"x" => error syntax
+"a" b => error syntax
+
 # python has these, this language doesn't
-'a' => error unsupported
 f"{x}" => error unsupported
 lambda: 1 => error unsupported
 [n for n in range(3)] => error unsupported
