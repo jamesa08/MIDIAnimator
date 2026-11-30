@@ -1,6 +1,6 @@
 import "@xyflow/react/dist/base.css";
 import BaseNode from "./BaseNode";
-import { CheckboxRow } from "../components/nodegraph/NodeFields";
+import { CheckboxRow, NumberInput } from "../components/nodegraph/NodeFields";
 import { useNodeSpec } from "../utils/node";
 import { useSetInputs } from "../utils/graphOps";
 
@@ -15,10 +15,12 @@ function scene_writer({ id, data, isConnectable }: { id: any; data: any; isConne
 
     const uiInject = {
         clean_keyframes: cleanKeyframesComponent,
+        write_order: <NumberInput id={id} input="write_order" label="Write Order" data={data} nodeData={nodeData} integer />,
     };
 
     const hiddenHandles = {
         clean_keyframes: true,
+        write_order: true,
     };
 
     // keyframes set on it (over MCP) are a whole map, too much to show under the socket

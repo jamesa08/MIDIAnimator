@@ -640,6 +640,15 @@ fn equal_values_made_again_keep_a_writer_fresh() {
 }
 
 #[test]
+fn scene_writers_write_in_their_write_order() {
+    // lower first, ties (unset is 0) in graph order
+    let writer = |id: &str, order: Option<f64>| node(id, json!({ "inputs": { "keyframes": {}, "write_order": order } }));
+    let root = graph(vec![writer("scene_writer-1", Some(2.0)), writer("scene_writer-2", None), writer("scene_writer-3", Some(-1.0)), writer("scene_writer-4", Some(0.0))], &[]);
+    let (record, _) = run_writes(&root, false, Memo::default());
+    assert_eq!(record.fresh, vec!["scene_writer-3", "scene_writer-2", "scene_writer-4", "scene_writer-1"]);
+}
+
+#[test]
 fn a_failed_write_is_stale() {
     // the real scene writer fails, Blender isn't connected
     let root = writer_graph(1.0);

@@ -19,9 +19,9 @@ export const specDefault = (nodeData: any, input: string) => nodeData?.handles?.
 
 // the box for a number input with no socket, on a row of its own, showing what it runs with. emptied unsets it, back to
 // the default
-export function NumberInput({ id, input, label, data, nodeData }: { id: string; input: string; label: string; data: any; nodeData: any }) {
+export function NumberInput({ id, input, label, data, nodeData, integer }: { id: string; input: string; label: string; data: any; nodeData: any; integer?: boolean }) {
     const setInputs = useSetInputs();
-    return <NumberBox className="node-field border border-gray-400 rounded" label={label} value={data?.inputs?.[input] ?? specDefault(nodeData, input)} readOnly={data === "preview"} onChange={(value) => setInputs(id, { [input]: value })} onClear={() => setInputs(id, { [input]: null })} />;
+    return <NumberBox className="node-field border border-gray-400 rounded" label={label} integer={integer} value={data?.inputs?.[input] ?? specDefault(nodeData, input)} readOnly={data === "preview"} onChange={(value) => setInputs(id, { [input]: value })} onClear={() => setInputs(id, { [input]: null })} />;
 }
 
 // a checkbox with its name, every one on a node. the box itself is nodrag, its name drags the node like the rest of it:

@@ -56,6 +56,9 @@ pub const PATH_SEP: char = '/';
 /// separates a node's id from the output a stand-in for it gives (`split_partial_outputs`), `assign_notes_to_objects-1#object_notes`
 pub const PARTIAL_SEP: char = '#';
 
+/// the input of a node writing to Blender that says when it writes among the graph's others, lower first
+pub const WRITE_ORDER: &str = "write_order";
+
 /// input or output id to value
 type Values = Vec<(Arc<str>, Val)>;
 
@@ -584,6 +587,13 @@ impl Plan {
             .collect();
 
         let order: Vec<usize> = graph.topo_order().iter().filter_map(|id| index.get(id.as_str()).copied()).collect();
+        // nodes writing to Blender feed nothing, they go last in their Write Order: lower first, ties in graph order. a
+        // later write lands on top of an earlier one on the same object
+        let writes = |i: &usize| !nodes[*i].realtime && graph.edges_from(&nodes[*i].id, None).next().is_none();
+        let write_order = |i: usize| graph.nodes[i].inputs().and_then(|inputs| inputs.get(WRITE_ORDER)).and_then(Value::as_f64).unwrap_or(0.0);
+        let (mut writers, mut order): (Vec<usize>, Vec<usize>) = order.into_iter().partition(writes);
+        writers.sort_by(|a, b| write_order(*a).total_cmp(&write_order(*b)));
+        order.extend(writers);
         let mut plan = Plan {
             group_output: nodes.iter().position(|n| matches!(n.kind, Kind::GroupOutput)),
             nodes,

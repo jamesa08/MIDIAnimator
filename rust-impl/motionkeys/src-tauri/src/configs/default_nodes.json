@@ -830,6 +830,14 @@
                         "data_type": "bool",
                         "hidden": true,
                         "description": "Clear each object's existing animation before writing. Off adds the keys to the curves already there."
+                    },
+                    {
+                        "id": "write_order",
+                        "default": 0,
+                        "name": "Write Order",
+                        "data_type": "f64",
+                        "hidden": true,
+                        "description": "When it writes among the scene writers in its graph: lower first, ties in graph order. A later write lands on top of an earlier one on the same object (with Clean Keyframes on, it replaces it)."
                     }
                 ],
                 "outputs": []
