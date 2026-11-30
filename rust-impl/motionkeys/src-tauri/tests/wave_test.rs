@@ -114,6 +114,20 @@ fn a_springs_turns_are_flat_keys() {
     assert_eq!(turns.len(), 8);
 }
 
+// more swings than the turn search's fewest samples, each turn still gets its key
+#[test]
+fn a_spring_with_many_swings_keeps_every_turn() {
+    let s = Spring {
+        period: 1.5 / 400.0,
+        ..spring()
+    };
+    let keys = s.keys();
+    assert_eq!(check_keys(&keys), None);
+    let turns = keys.iter().filter(|k| k.left[1] == k.value && k.right[1] == k.value && k.time > 0.0 && k.time < 1.5).count();
+    assert_eq!(turns, 800);
+    assert!(worst(&keys, |t| s.value(t)) <= TOLERANCE * range(&keys) * 1.5, "strays {}", worst(&keys, |t| s.value(t)));
+}
+
 // MARK: - Cymbal
 
 #[test]

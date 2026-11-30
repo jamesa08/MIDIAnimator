@@ -8,8 +8,10 @@ use crate::utils::curve::{auto_handles, cubic, Interpolation, Key};
 /// how far a baked curve may be from its function, a share of how far the function moves (the bridges' tolerance, §14)
 pub const TOLERANCE: f64 = 0.001;
 
-// how many samples look for turns in each piece of a function, and measure each baked segment
+// how many samples look for turns in each piece of a function at least, and between two turns, and measure each baked
+// segment
 const SEARCH_SAMPLES: usize = 512;
+const SAMPLES_PER_TURN: f64 = 32.0;
 const CHECK_SAMPLES: usize = 48;
 // how many times a segment can be split in half to follow its function
 const MAX_SPLITS: u32 = 12;
@@ -103,7 +105,7 @@ impl Spring {
     }
 
     pub fn keys(&self) -> Vec<Key> {
-        bake(|t| self.value(t), |t, after| self.slope(t, after), &self.breaks())
+        bake(|t| self.value(t), |t, after| self.slope(t, after), &self.breaks(), self.period / 2.0)
     }
 }
 
@@ -152,7 +154,9 @@ impl Cymbal {
     /// the keys of each axis
     pub fn keys(&self) -> [Vec<Key>; 2] {
         let breaks = self.spring.breaks();
-        [0, 1].map(|axis| bake(|t| self.value(axis, t), |t, after| self.slope(axis, t, after), &breaks))
+        // the faster swing's turns are the closest
+        let gap = self.spring.period.min(self.slower().period) / 2.0;
+        [0, 1].map(|axis| bake(|t| self.value(axis, t), |t, after| self.slope(axis, t, after), &breaks, gap))
     }
 }
 
@@ -207,9 +211,10 @@ struct Point {
 
 /// bezier keys that follow `value` from the first break to the last within `TOLERANCE`, with as few keys as it takes.
 /// `slope(t, after)` is the function's slope on either side of `t`, `breaks` are where it jumps (and where the function
-/// starts and ends moving, it holds past them). keys go on the breaks and every turn, each handle along its slope and as
-/// long as follows the function closest, and only segments that still stray get a key in their middle
-pub fn bake(value: impl Fn(f64) -> f64, slope: impl Fn(f64, bool) -> f64, breaks: &[f64]) -> Vec<Key> {
+/// starts and ends moving, it holds past them). `turn_gap` is about the least time between two of its turns, so a wave
+/// with many swings is searched finely enough to find each one. keys go on the breaks and every turn, each handle along
+/// its slope and as long as follows the function closest, and only segments that still stray get a key in their middle
+pub fn bake(value: impl Fn(f64) -> f64, slope: impl Fn(f64, bool) -> f64, breaks: &[f64], turn_gap: f64) -> Vec<Key> {
     let mut breaks: Vec<f64> = breaks.iter().copied().filter(|t| t.is_finite()).collect();
     breaks.sort_by(f64::total_cmp);
     breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
@@ -224,9 +229,15 @@ pub fn bake(value: impl Fn(f64) -> f64, slope: impl Fn(f64, bool) -> f64, breaks
     let mut times = breaks.clone();
     for pair in breaks.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        let step = (b - a) / SEARCH_SAMPLES as f64;
+        // two turns inside one step would be missed
+        let samples = if turn_gap > 0.0 {
+            SEARCH_SAMPLES.max(((b - a) / turn_gap * SAMPLES_PER_TURN).ceil() as usize)
+        } else {
+            SEARCH_SAMPLES
+        };
+        let step = (b - a) / samples as f64;
         let inside = |i: usize| a + step * i as f64;
-        for i in 0..SEARCH_SAMPLES {
+        for i in 0..samples {
             let (t0, t1) = (inside(i), inside(i + 1));
             let (s0, s1) = (slope(t0, true), slope(t1, false));
             if s0 != 0.0 && s1 != 0.0 && (s0 > 0.0) != (s1 > 0.0) {
